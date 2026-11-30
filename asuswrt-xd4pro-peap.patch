@@ -1,0 +1,138 @@
+--- a/release/src/router/www/Advanced_WAN_Content.asp
++++ b/release/src/router/www/Advanced_WAN_Content.asp
+@@ -2618,6 +2618,7 @@
+ 							    <select class="input_option" name="wan_auth_x" onChange="change_wan_type(document.form.wan_proto.value);">
+ 							    <option value="" <% nvram_match("wan_auth_x", "", "selected"); %>><#wl_securitylevel_0#></option>
+ 							    <option value="8021x-md5" <% nvram_match("wan_auth_x", "8021x-md5", "selected"); %>>802.1x MD5</option>
++							    <option value="8021x-peap" <% nvram_match("wan_auth_x", "8021x-peap", "selected"); %>>802.1x PEAP (MSCHAPv2)</option>
+ 							    </select></td>
+ 							</tr>
+ 				<tr>
+--- a/release/src/router/rc/auth.c
++++ b/release/src/router/rc/auth.c
+@@ -15,10 +15,20 @@
+ 
+ #ifdef RTCONFIG_EAPOL
+ static int
++is_wan_8021x_auth(const char *auth)
++{
++	return auth &&
++	       (strcmp(auth, "8021x-md5") == 0 ||
++	        strcmp(auth, "8021x-peap") == 0);
++}
++
++static int
+ start_wpa_supplicant(int unit, int restart)
+ {
+ 	FILE *fp;
+ 	char tmp[100], prefix[sizeof("wanXXXXXXXXXX_")];
++	const char *wan_auth;
++	int use_peap;
+ 	char options[sizeof("/etc/wpa_supplicant-wanXXXXXXXXXX.conf")];
+ 	char control[sizeof("/var/run/wpa_supplicant-wanXXXXXXXXXX")];
+ 	char pidfile[sizeof("/var/run/wpa_supplicant-wanXXXXXXXXXX.pid")];
+@@ -44,8 +54,21 @@
+ 	snprintf(control, sizeof(control), "/var/run/wpa_supplicant-wan%d", unit);
+ 	snprintf(pidfile, sizeof(pidfile), "/var/run/wpa_supplicant-wan%d.pid", unit);
+ 
+-	if (restart && kill_pidfile_s(pidfile, 0) == 0)
+-		return kill_pidfile_s(pidfile, SIGUSR2);
++	wan_auth = nvram_safe_get(strcat_r(prefix, "auth_x", tmp));
++	use_peap = strcmp(wan_auth, "8021x-peap") == 0;
++
++	/*
++	 * A method or credential change requires a new configuration and a
++	 * clean process restart. SIGUSR2 alone would reuse the old config.
++	 */
++	if (restart)
++		kill_pidfile_tk(pidfile);
++
++	/* Preserve the stock MD5 path; use the modern build only for PEAP. */
++	if (use_peap) {
++		wpa_argv[0] = "/usr/sbin/wpa_supplicant-2.7";
++		cli_argv[0] = "/usr/sbin/wpa_cli-2.7";
++	}
+ 
+ 	/* Get interface */
+ 	wpa_argv[4] = nvram_safe_get(strcat_r(prefix, "ifname", tmp));
+@@ -70,15 +93,19 @@
+ 		"fast_reauth=1\n"
+ 		"network={\n"
+ 		"	key_mgmt=IEEE8021X\n"
+-		"	eap=MD5\n"
++		"	eap=%s\n"
++		"%s"
+ 		"	identity=\"%s\"\n"
+ 		"	password=\"%s\"\n"
+ 		"	eapol_flags=0\n"
+ 		"}\n",
+ 		control,
++		use_peap ? "PEAP" : "MD5",
++		use_peap ? "	phase2=\"auth=MSCHAPV2\"\n" : "",
+ 		nvram_safe_get(strcat_r(prefix, "pppoe_username", tmp)),
+ 		nvram_safe_get(strcat_r(prefix, "pppoe_passwd", tmp)));
+ 	fclose(fp);
++	chmod(options, S_IRUSR | S_IWUSR);
+ 
+ 	/* Start supplicant & monitor */
+ 	ret = _eval(wpa_argv, NULL, 0, NULL);
+@@ -113,7 +140,8 @@
+ 		return EINVAL;
+ 	snprintf(prefix, sizeof(prefix), "wan%d_", unit);
+ 
+-	if (!nvram_match(strcat_r(prefix, "auth_x", tmp), "8021x-md5"))
++	if (!is_wan_8021x_auth(
++		    nvram_safe_get(strcat_r(prefix, "auth_x", tmp))))
+ 		return 0;
+ 
+ 	if (strncmp(argv[2], "CONNECTED", sizeof("CONNECTED")) == 0)
+@@ -160,7 +188,7 @@
+ 
+ 	wan_auth = nvram_safe_get(strcat_r(prefix, "auth_x", tmp));
+ #ifdef RTCONFIG_EAPOL
+-	if (strcmp(wan_auth, "8021x-md5") == 0 && !wan_up)
++	if (is_wan_8021x_auth(wan_auth) && !wan_up)
+ 		ret = start_wpa_supplicant(unit, 0);
+ #endif
+ 
+@@ -207,7 +235,7 @@
+ 
+ 	wan_auth = nvram_safe_get(strcat_r(prefix, "auth_x", tmp));
+ #ifdef RTCONFIG_EAPOL
+-	if (strcmp(wan_auth, "8021x-md5") == 0)
++	if (is_wan_8021x_auth(wan_auth))
+ 		ret = start_wpa_supplicant(unit, 1);
+ #endif
+ 
+--- a/release/src-rt-5.04axhnd.675x/bcmdrivers/broadcom/net/wl/impl87/main/components/opensource/router_tools/wpa_supplicant/wpa_supplicant/brcm.config
++++ b/release/src-rt-5.04axhnd.675x/bcmdrivers/broadcom/net/wl/impl87/main/components/opensource/router_tools/wpa_supplicant/wpa_supplicant/brcm.config
+@@ -99,7 +99,7 @@
+ # CONFIG_USE_NDISUIO=y
+ 
+ # Driver interface for wired Ethernet drivers
+-#CONFIG_DRIVER_WIRED=y
++CONFIG_DRIVER_WIRED=y
+ 
+ # Driver interface for the Broadcom RoboSwitch family
+ #CONFIG_DRIVER_ROBOSWITCH=y
+--- a/release/src/router/iperf3/configure.ac
++++ b/release/src/router/iperf3/configure.ac
+@@ -42,6 +42,7 @@
+ # Checks for tools: c compiler, ranlib (used for creating static libraries),
+ # symlinks and libtool
+ AC_PROG_CC
++AC_PROG_CPP
+ AC_PROG_RANLIB
+ AC_PROG_LN_S
+ AC_PROG_LIBTOOL
+--- a/release/src/router/Makefile
++++ b/release/src/router/Makefile
+@@ -6781,7 +6781,7 @@
+ 
+ strongswan/Makefile: strongswan/configure
+ 	cd strongswan && \
+-	ac_cv_prog_cc_c99=no $(CONFIGURE) \
++	PYTHON=/usr/bin/python3 ac_cv_prog_cc_c99=no $(CONFIGURE) \
+ 	--prefix=/usr/ --bindir=/usr/sbin --sysconfdir=/etc/ --localstatedir=/var/ --libexecdir=/usr/lib \
+ 	--enable-silent-rules \
+ 	--disable-gmp --enable-openssl \
